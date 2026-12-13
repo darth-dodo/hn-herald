@@ -10,9 +10,10 @@ Privacy-First Rate Limiting:
     - In-memory state that resets on application restart
     - No analytics or usage metrics collected
 
-The rate limiter uses a simple token bucket algorithm via the `ratelimit`
-library, with automatic sleep-and-retry behavior to handle rate limit
-exceeded scenarios gracefully.
+The rate limiter uses one module-level fixed-window counter from the
+`ratelimit` library, shared by every decorated endpoint. When the window is
+full the request fails fast with HTTP 429 instead of sleeping, so the event
+loop is never blocked.
 
 Limitations:
     - In-memory storage: Limits reset on application restart
@@ -38,7 +39,8 @@ import logging
 from functools import wraps
 from typing import TYPE_CHECKING, Any, cast, overload
 
-from ratelimit import RateLimitException, limits, sleep_and_retry
+from fastapi import HTTPException, status
+from ratelimit import RateLimitException, limits
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -53,12 +55,16 @@ CALLS: int = 30
 PERIOD: int = 60
 """Rate limit period in seconds."""
 
+# One global bucket for the whole process (not per call or per function).
+_limiter = limits(calls=CALLS, period=PERIOD)
+_acquire = _limiter(lambda: None)
 
-class RateLimitExceededError(Exception):
-    """Exception raised when rate limit is exceeded and cannot be retried.
 
-    This exception wraps the underlying ratelimit library exception to provide
-    a clean interface for error handling in FastAPI exception handlers.
+class RateLimitExceededError(HTTPException):
+    """Raised when the global rate limit is exceeded.
+
+    Subclasses HTTPException so FastAPI answers with HTTP 429 and a
+    Retry-After header without a custom exception handler.
 
     Attributes:
         message: Human-readable error message.
@@ -74,80 +80,39 @@ class RateLimitExceededError(Exception):
         """
         self.message = message
         self.retry_after = retry_after
-        super().__init__(message)
+        super().__init__(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=message,
+            headers={"Retry-After": str(retry_after)},
+        )
 
 
-def _create_sync_wrapper[**P, R](
-    func: Callable[P, R],
-) -> Callable[P, R]:
-    """Create a rate-limited wrapper for synchronous functions.
+def _check_limit(name: str) -> None:
+    """Consume one slot from the global bucket or raise RateLimitExceededError."""
+    try:
+        _acquire()
+    except RateLimitException as e:
+        logger.warning(
+            "Rate limit exceeded for %s",
+            name,
+            extra={
+                "event_type": "rate_limit_exceeded",
+                "function": name,
+                "calls_limit": CALLS,
+                "period_seconds": PERIOD,
+            },
+        )
+        raise RateLimitExceededError(
+            f"Rate limit exceeded: {CALLS} calls per {PERIOD} seconds",
+            retry_after=max(1, int(e.period_remaining)),
+        ) from e
 
-    Args:
-        func: The synchronous function to wrap.
 
-    Returns:
-        Rate-limited wrapper function.
-    """
-
-    @sleep_and_retry
-    @limits(calls=CALLS, period=PERIOD)
-    @wraps(func)
-    def sync_wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-        return func(*args, **kwargs)
-
-    return cast("Callable[P, R]", sync_wrapper)
-
-
-def _create_async_wrapper[**P, R](
-    func: Callable[P, Awaitable[R]],
-) -> Callable[P, Awaitable[R]]:
-    """Create a rate-limited wrapper for asynchronous functions.
-
-    The ratelimit library's decorators are synchronous, so we apply them
-    to a sync wrapper function and then await the actual async call.
-    This ensures proper rate limiting while maintaining async behavior.
-
-    Args:
-        func: The asynchronous function to wrap.
-
-    Returns:
-        Rate-limited async wrapper function.
-    """
-
-    @wraps(func)
-    async def async_wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-        # Create a synchronous rate-limited function that we can call
-        # The rate limiting happens in the sync layer, then we await the result
-
-        @sleep_and_retry
-        @limits(calls=CALLS, period=PERIOD)
-        def rate_limited_call() -> Awaitable[R]:
-            return func(*args, **kwargs)
-
-        try:
-            # Get the coroutine from the rate-limited sync wrapper
-            coro = rate_limited_call()
-            # Await the actual async function
-            result: R = await coro
-            return result
-        except RateLimitException as e:
-            logger.warning(
-                "Rate limit exceeded for %s: %s",
-                func.__name__,
-                str(e),
-                extra={
-                    "event_type": "rate_limit_exceeded",
-                    "function": func.__name__,
-                    "calls_limit": CALLS,
-                    "period_seconds": PERIOD,
-                },
-            )
-            raise RateLimitExceededError(
-                f"Rate limit exceeded: {CALLS} calls per {PERIOD} seconds",
-                retry_after=PERIOD,
-            ) from e
-
-    return async_wrapper
+def reset_rate_limit() -> None:
+    """Clear the global bucket (used by tests)."""
+    with _limiter.lock:
+        _limiter.num_calls = 0
+        _limiter.last_reset = _limiter.clock()
 
 
 @overload
@@ -161,25 +126,10 @@ def rate_limit[**P, R](func: Callable[P, R]) -> Callable[P, R]: ...
 def rate_limit[**P, R](
     func: Callable[P, R] | Callable[P, Awaitable[Any]],
 ) -> Callable[P, R] | Callable[P, Awaitable[Any]]:
-    """Rate limit decorator with sleep-and-retry behavior.
+    """Rate limit decorator that fails fast with HTTP 429.
 
-    Applies global rate limiting to protect upstream API quotas.
-    Supports both synchronous and asynchronous functions.
-
-    Privacy Note:
-        This decorator implements global rate limiting without any
-        per-client tracking. All requests share the same rate limit
-        bucket, consistent with the privacy-first architecture.
-
-    Configuration:
-        - CALLS: Maximum requests allowed (default: 30)
-        - PERIOD: Time window in seconds (default: 60)
-
-    Behavior:
-        When the rate limit is reached, the decorator will automatically
-        sleep and retry (via sleep_and_retry) rather than immediately
-        raising an exception. This provides graceful degradation under
-        load.
+    All decorated functions share one global bucket of CALLS per PERIOD,
+    consistent with the privacy-first architecture (no per-client tracking).
 
     Args:
         func: The function to rate limit. Can be sync or async.
@@ -187,20 +137,27 @@ def rate_limit[**P, R](
     Returns:
         Rate-limited wrapper that preserves the original function signature.
 
-    Example:
-        >>> @rate_limit
-        ... async def generate_digest(profile: UserProfile) -> Digest:
-        ...     # This endpoint is protected by rate limiting
-        ...     return await pipeline.execute(profile)
-
-        >>> @rate_limit
-        ... def sync_operation() -> str:
-        ...     return "result"
+    Raises:
+        RateLimitExceededError: When the global limit is exceeded.
     """
-    # Check if the function is a coroutine function
     if asyncio.iscoroutinefunction(func):
-        return _create_async_wrapper(func)
-    return _create_sync_wrapper(func)  # type: ignore[return-value]
+        async_func = cast("Callable[P, Awaitable[Any]]", func)
+
+        @wraps(async_func)
+        async def async_wrapper(*args: P.args, **kwargs: P.kwargs) -> Any:
+            _check_limit(async_func.__name__)
+            return await async_func(*args, **kwargs)
+
+        return async_wrapper
+
+    sync_func = cast("Callable[P, R]", func)
+
+    @wraps(sync_func)
+    def sync_wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+        _check_limit(sync_func.__name__)
+        return sync_func(*args, **kwargs)
+
+    return sync_wrapper
 
 
 __all__ = [
@@ -208,4 +165,5 @@ __all__ = [
     "PERIOD",
     "RateLimitExceededError",
     "rate_limit",
+    "reset_rate_limit",
 ]

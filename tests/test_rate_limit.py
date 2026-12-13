@@ -188,22 +188,30 @@ class TestRateLimitEnforcement:
         assert result == "async"
 
 
-class TestSleepAndRetryBehavior:
-    """Tests for sleep_and_retry functionality integration."""
+class TestFailFastBehavior:
+    """Tests that the global limit trips and fails fast with HTTP 429."""
 
-    @patch("time.sleep")
-    async def test_rate_limit_uses_sleep_and_retry(self, mock_sleep):
-        from hn_herald.rate_limit import rate_limit
+    async def test_limit_trips_with_429_across_functions(self):
+        from hn_herald.rate_limit import CALLS, RateLimitExceededError, rate_limit
 
-        # The sleep_and_retry decorator from ratelimit library wraps the function
-        # to sleep when rate limit is exceeded. We verify the structure.
         @rate_limit
-        async def test_func():
-            return "done"
+        async def func_a():
+            return "a"
 
-        # Function should still work
-        result = await test_func()
-        assert result == "done"
+        @rate_limit
+        async def func_b():
+            return "b"
+
+        # Both functions share one global bucket.
+        for _ in range(CALLS):
+            await func_a()
+
+        with pytest.raises(RateLimitExceededError) as exc_info:
+            await func_b()
+
+        assert exc_info.value.status_code == 429
+        assert exc_info.value.headers is not None
+        assert "Retry-After" in exc_info.value.headers
 
     async def test_decorator_chain_order(self):
         from hn_herald.rate_limit import rate_limit

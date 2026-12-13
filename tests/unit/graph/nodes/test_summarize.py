@@ -3,6 +3,7 @@
 Tests the summarize node which batch summarizes articles using LLMService.
 """
 
+import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -61,6 +62,38 @@ class TestSummarizeSuccess:
         # Assert
         mock_llm_service.summarize_articles_batch.assert_called_once_with(articles)
         assert "summarized_articles" in result
+
+    @pytest.mark.asyncio
+    async def test_summarize_runs_llm_off_event_loop_thread(self):
+        """The blocking LLM call must not run on the event loop thread."""
+        articles = [
+            Article(
+                story_id=1,
+                title="Article 1",
+                url="https://example.com/1",
+                hn_url="https://news.ycombinator.com/item?id=1",
+                hn_score=100,
+                author="user1",
+                content="Content 1",
+                word_count=2,
+                status=ExtractionStatus.SUCCESS,
+            )
+        ]
+        loop_thread = threading.get_ident()
+        call_threads: list[int] = []
+
+        def fake_batch(arts):
+            call_threads.append(threading.get_ident())
+            return []
+
+        service = MagicMock()
+        service.summarize_articles_batch.side_effect = fake_batch
+
+        with patch("hn_herald.graph.nodes.summarize.LLMService", return_value=service):
+            await summarize({"filtered_articles": articles})
+
+        assert call_threads
+        assert call_threads[0] != loop_thread
 
     @pytest.mark.asyncio
     async def test_summarize_returns_summarized_articles(self):

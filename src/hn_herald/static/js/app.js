@@ -90,6 +90,29 @@ function removeAllTags(fieldId) {
   updateHiddenInput(fieldId, []);
 }
 
+// Escape a value for safe interpolation into HTML text or attributes
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+// Allow only http(s) URLs in hrefs, escaped for the attribute
+function safeUrl(url) {
+  try {
+    const parsed = new URL(String(url));
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return escapeHtml(parsed.href);
+    }
+  } catch (e) {
+    // Not an absolute URL
+  }
+  return '#';
+}
+
 // Update tag display
 function updateTagDisplay(fieldId) {
   const selectedDiv = document.getElementById(`${fieldId}-selected`);
@@ -103,7 +126,7 @@ function updateTagDisplay(fieldId) {
   }
 
   const tagList = tags.map(tag =>
-    `<span class="hn-tag-selected">${tag} <a href="#" class="hn-tag-remove" onclick="removeTag('${fieldId}', '${tag}'); return false;">[×]</a></span>`
+    `<span class="hn-tag-selected" data-tag="${escapeHtml(tag)}">${escapeHtml(tag)} <a href="#" class="hn-tag-remove" onclick="removeTag('${fieldId}', this.parentElement.dataset.tag); return false;">[×]</a></span>`
   ).join(' ');
 
   selectedDiv.innerHTML = '<span style="color: var(--secondary-color); font-size: 9pt;">Selected: </span>' + tagList + ' <a href="#" onclick="removeAllTags(\'' + fieldId + '\'); return false;" style="color: var(--secondary-color); font-size: 8pt; text-decoration: none; margin-left: 8px;">[remove all]</a>';
@@ -319,30 +342,35 @@ async function generateDigest() {
 
       for (const line of lines) {
         if (line.startsWith('data: ')) {
+          let data;
           try {
-            const data = JSON.parse(line.substring(6));
-
-            if (data.stage === 'error') {
-              throw new Error(data.message);
-            } else if (data.stage === 'complete') {
-              // Hide loading and show results
-              if (funFactInterval) clearInterval(funFactInterval);
-              currentFunFactInterval = null;
-              currentAbortController = null;
-              if (loadingDiv) loadingDiv.style.display = 'none';
-              if (buttonDiv) buttonDiv.style.display = 'block';
-
-              console.log('Digest generated successfully:', data.digest);
-              console.log('Has stats?', !!data.digest.stats, 'Stats:', data.digest.stats);
-              if (resultsDiv && data.digest.articles) {
-                displayDigestResults(data.digest);
-              }
-            } else if (data.message) {
-              // Update the pipeline stage message
-              updatePipelineStage(data.message);
-            }
+            data = JSON.parse(line.substring(6));
           } catch (parseError) {
             console.error('Failed to parse SSE data:', parseError);
+            continue;
+          }
+
+          // Thrown outside the parse try so the outer catch shows it
+          if (data.stage === 'error') {
+            throw new Error(data.message || 'Digest generation failed');
+          }
+
+          if (data.stage === 'complete') {
+            // Hide loading and show results
+            if (funFactInterval) clearInterval(funFactInterval);
+            currentFunFactInterval = null;
+            currentAbortController = null;
+            if (loadingDiv) loadingDiv.style.display = 'none';
+            if (buttonDiv) buttonDiv.style.display = 'block';
+
+            console.log('Digest generated successfully:', data.digest);
+            console.log('Has stats?', !!data.digest.stats, 'Stats:', data.digest.stats);
+            if (resultsDiv && data.digest.articles) {
+              displayDigestResults(data.digest);
+            }
+          } else if (data.message) {
+            // Update the pipeline stage message
+            updatePipelineStage(data.message);
           }
         }
       }
@@ -366,7 +394,7 @@ async function generateDigest() {
     if (loadingDiv) loadingDiv.style.display = 'none';
     if (buttonDiv) buttonDiv.style.display = 'block';
     if (resultsDiv) {
-      resultsDiv.innerHTML = `<div style="color: #cc0000; padding: 16px;">Error: ${error.message}</div>`;
+      resultsDiv.innerHTML = `<div style="color: #cc0000; padding: 16px;">Error: ${escapeHtml(error.message)}</div>`;
     }
   }
 }
@@ -386,19 +414,19 @@ function displayDigestResults(data) {
     html += `
       <div class="hn-article" style="margin-bottom: 16px; padding: 12px; border: 1px solid var(--border-color); background: var(--selected-bg);">
         <div style="font-weight: bold; margin-bottom: 4px;">
-          ${index + 1}. <a href="${article.url}" target="_blank" rel="noopener" style="color: var(--primary-color);">${article.title}</a>
+          ${index + 1}. <a href="${safeUrl(article.url)}" target="_blank" rel="noopener" style="color: var(--primary-color);">${escapeHtml(article.title)}</a>
         </div>
         <div style="font-size: 9pt; color: var(--secondary-color); margin-bottom: 8px;">
-          ${article.hn_score} points |
-          <a href="${article.hn_url}" target="_blank" rel="noopener" style="color: var(--secondary-color);">discuss</a> |
+          ${escapeHtml(article.hn_score)} points |
+          <a href="${safeUrl(article.hn_url)}" target="_blank" rel="noopener" style="color: var(--secondary-color);">discuss</a> |
           relevance: ${(article.relevance_score * 100).toFixed(0)}%
         </div>
-        <div style="font-size: 9pt; margin-bottom: 8px;">${article.summary}</div>
+        <div style="font-size: 9pt; margin-bottom: 8px;">${escapeHtml(article.summary)}</div>
         <div style="font-size: 9pt; color: var(--secondary-color);">
-          <strong>Key points:</strong> ${article.key_points.join(' • ')}
+          <strong>Key points:</strong> ${article.key_points.map(escapeHtml).join(' • ')}
         </div>
         <div style="font-size: 9pt; color: var(--secondary-color); margin-top: 4px;">
-          <strong>Tags:</strong> ${article.tech_tags.join(', ')}
+          <strong>Tags:</strong> ${article.tech_tags.map(escapeHtml).join(', ')}
         </div>
       </div>
     `;
