@@ -27,9 +27,11 @@ COPY uv.lock* .
 COPY README.md .
 COPY src/ src/
 
-# Create venv and install the package (production dependencies only)
-# Using --system to install into the container's Python environment
-RUN uv pip install --system .
+# Install the exact locked production dependencies, then the package itself.
+# Plain "uv pip install ." ignores uv.lock and pulled an incompatible Starlette.
+RUN uv export --frozen --no-dev --no-emit-project -o requirements.txt \
+    && uv pip install --system -r requirements.txt \
+    && uv pip install --system --no-deps .
 
 # Expose the application port
 EXPOSE 8000

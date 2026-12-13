@@ -42,7 +42,7 @@ services:
 
     # Health Check Configuration
     # Render will poll this endpoint to verify service health
-    healthCheckPath: /api/health
+    healthCheckPath: /api/v1/health
 
     # Environment Variables
     envVars:
