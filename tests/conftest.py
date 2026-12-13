@@ -13,6 +13,14 @@ import pytest
 # =============================================================================
 
 
+@pytest.fixture(autouse=True)
+def _reset_rate_limit():
+    """Start every test with an empty global rate limit bucket."""
+    from hn_herald.rate_limit import reset_rate_limit
+
+    reset_rate_limit()
+
+
 @pytest.fixture
 def mock_story():
     """Create a mock Story object for testing.

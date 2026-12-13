@@ -6,6 +6,7 @@ Individual article failures are isolated and marked with error status.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -42,9 +43,9 @@ async def summarize(state: HNState) -> dict[str, Any]:
 
     logger.info("summarize: Batch summarizing %d articles", len(articles))
 
-    # Batch summarize using LLM service
+    # The LLM client and its retry backoff are blocking, so run them off the event loop.
     llm_service = LLMService()
-    summarized = llm_service.summarize_articles_batch(articles)
+    summarized = await asyncio.to_thread(llm_service.summarize_articles_batch, articles)
 
     # Collect errors from failed summarizations
     errors = [
