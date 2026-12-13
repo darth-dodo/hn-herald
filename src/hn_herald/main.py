@@ -107,11 +107,9 @@ async def root(request: Request) -> Response:
         }
 
         return templates.TemplateResponse(
+            request,
             "index.html",
-            {
-                "request": request,
-                "predefined_tags": predefined_tags,
-            },
+            {"predefined_tags": predefined_tags},
         )
 
     return JSONResponse(
